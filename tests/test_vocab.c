@@ -5,7 +5,7 @@
  *   make tests/test_vocab
  *   ./tests/test_vocab
  *
- * Tiny Shakespeare: vocab_size is around 65.
+ * Becquer corpus: UTF-8 byte vocab_size is above 50.
  */
 
 #include "vocab.h"
@@ -189,11 +189,11 @@ static void test_corpus_load(void)
     remove(path);
 }
 
-static const char *shakespeare_path(void)
+static const char *becquer_path(void)
 {
     static const char *candidates[] = {
-        "data/tinyshakespeare.txt",
-        "../data/tinyshakespeare.txt",
+        "data/becquer.txt",
+        "../data/becquer.txt",
     };
     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++)
     {
@@ -242,10 +242,10 @@ static void print_vocab(const corpus *c)
     printf("vocab_size %d\n", c->vocab_size);
 }
 
-static void test_shakespeare(void)
+static void test_becquer(void)
 {
-    const char *path = shakespeare_path();
-    check(path != NULL, "tinyshakespeare.txt is reachable");
+    const char *path = becquer_path();
+    check(path != NULL, "becquer.txt is reachable");
     if (path == NULL)
     {
         return;
@@ -254,7 +254,7 @@ static void test_shakespeare(void)
     corpus c;
     memset(&c, 0, sizeof c);
     corpus_load((char *)path, &c);
-    check(c.text != NULL && c.length > 1000, "shakespeare text is loaded");
+    check(c.text != NULL && c.length > 1000, "becquer text is loaded");
     if (c.text == NULL)
     {
         return;
@@ -262,31 +262,31 @@ static void test_shakespeare(void)
 
     CorpusSplit split;
     int split_ok = corpus_split_paragraphs(c.text, c.length, &split);
-    check(split_ok, "tiny Shakespeare splits into train, validation and test");
+    check(split_ok, "Becquer corpus splits into train, validation and test");
     if (split_ok)
     {
         check(split.train.start == 0 &&
               split.validation.start == split.train.length &&
               split.test.start == split.train.length + split.validation.length &&
               split.test.start + split.test.length == c.length,
-              "Shakespeare split covers contiguous byte ranges");
+              "Becquer split covers contiguous byte ranges");
         check(split.train.length * 100 >= c.length * 85 &&
               split.train.length * 100 <= c.length * 95 &&
               split.validation.length * 100 >= c.length * 2 &&
               split.validation.length * 100 <= c.length * 8 &&
               split.test.length * 100 >= c.length * 2,
-              "Shakespeare split stays close to 90/5/5");
+              "Becquer split stays close to 90/5/5");
     }
 
     corpus_build_vocab(&c);
     print_vocab(&c);
 
-    check(c.vocab_size > 50 && c.vocab_size < 80, "shakespeare vocab_size is near 65");
-    check(chars_are_sorted_unique(&c), "shakespeare chars are sorted");
-    check(stoi_matches_chars(&c), "shakespeare stoi matches chars");
-    check(vocab_encode_char(&c, '\x01') == -1, "a byte absent from shakespeare is -1");
+    check(c.vocab_size > 50 && c.vocab_size <= 256, "becquer vocab_size is within valid byte range");
+    check(chars_are_sorted_unique(&c), "becquer chars are sorted");
+    check(stoi_matches_chars(&c), "becquer stoi matches chars");
+    check(vocab_encode_char(&c, '\x01') == -1, "a byte absent from becquer is -1");
 
-    const char phrase[] = "First Citizen:";
+    const char phrase[] = "Gustavo Adolfo";
     int roundtrip = 1;
     for (size_t i = 0; phrase[i] != '\0'; i++)
     {
@@ -296,7 +296,7 @@ static void test_shakespeare(void)
             roundtrip = 0;
         }
     }
-    check(roundtrip, "shakespeare decodes the encoding of \"First Citizen:\"");
+    check(roundtrip, "becquer decodes the encoding of \"Gustavo Adolfo\"");
 
     free(c.text);
 }
@@ -645,7 +645,7 @@ int main(void)
     test_high_byte();
     test_empty_text();
     test_corpus_load();
-    test_shakespeare();
+    test_becquer();
     test_sample_and_one_hot();
     test_bpe_roundtrip();
     test_token_windows();

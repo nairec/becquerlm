@@ -3,22 +3,39 @@ backlog.md
 plan.md
 estructura.md
 
-# Videos
+# Videos y temporales
 *.mp4
+*.tmp
 
-# Binarios y objetos
+# Binarios, bibliotecas y objetos compilados
 *.exe
 *.o
 *.obj
 *.pdb
+*.dll
+*.lib
+*.exp
+*.so
+*.dylib
+becquer
 slmx_cuda.dll
 slmx_cuda.lib
 slmx_cuda.exp
 bin/
 
-# Pesos entrenados
+# Caché de Python
+__pycache__/
+*.py[cod]
+
+# Corpus masivo de preentrenamiento (regenerable con scripts/)
+data/literatura_xix.txt
+data/literatura_*.txt
+data/DonQuijote.txt
+
+# Pesos entrenados (mantener solo el modelo final becquer-5-ft.best.bin)
 *.bin
-models/
+models/*
+!models/becquer-5-ft.best.bin
 
 # Secretos
 .env

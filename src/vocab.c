@@ -4,7 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BPE_PAIR_COUNT = BPE_MAX_VOCAB_SIZE * BPE_MAX_VOCAB_SIZE };
+enum {
+    BPE_PAIR_COUNT = BPE_MAX_VOCAB_SIZE * BPE_MAX_VOCAB_SIZE,
+    BPE_TRAIN_SAMPLE_BYTES = 4 * 1024 * 1024
+};
 
 /* Helper function for loading text file into corpus text */
 char* load_file(const char* path, size_t* len) {
@@ -38,12 +41,12 @@ char* load_file(const char* path, size_t* len) {
     return buffer;
 }
 
-void corpus_load(char *path, corpus *corpus)
+void corpus_load(const char *path, corpus *corpus)
 {
     size_t len = 0;
     char* text = load_file(path, &len);
     if (!text) {
-        fprintf(stderr, "corpus_load: Failure loading text file into corpus\n");
+        fprintf(stderr, "corpus_load: could not read %s\n", path);
         exit(EXIT_FAILURE);
     }
 
@@ -166,7 +169,15 @@ static int bpe_merge_once(BpeTokenizer *bpe, int *ids, size_t *count,
 
 int bpe_train(corpus *data)
 {
-    size_t count = data->length;
+    size_t sample_length = data->length;
+    int sampled = 0;
+    if (sample_length > BPE_TRAIN_SAMPLE_BYTES)
+    {
+        sample_length = BPE_TRAIN_SAMPLE_BYTES;
+        sampled = 1;
+    }
+
+    size_t count = sample_length;
     int *ids;
 
     if (!copy_byte_ids((const unsigned char *)data->text, count, &ids))
@@ -191,6 +202,13 @@ int bpe_train(corpus *data)
                 break;
         }
         free(frequencies);
+    }
+
+    if (sampled)
+    {
+        free(ids);
+        if (!bpe_encode(&bpe, (const unsigned char *)data->text, data->length, &ids, &count))
+            return 0;
     }
 
     free(data->token_ids);

@@ -17,7 +17,6 @@
 
 enum {
     DEFAULT_CONTEXT = 64,
-    DEFAULT_LEGACY_HIDDEN = 128,
     BATCH_SIZE = 16,
     DEFAULT_STEPS = 10000,
     CHECKPOINT_INTERVAL = 1000,
@@ -27,17 +26,22 @@ enum {
 };
 
 #define MODEL_DIRECTORY "models"
-#define DEFAULT_MODEL_NAME "tinyshakespeare-bpe"
+#define HISTORY_DIRECTORY "training-history"
+#define DEFAULT_MODEL_NAME "becquer-bpe"
 
-static char dataset_path[] = "data/tinyshakespeare.txt";
-static const char default_model_path[] = MODEL_DIRECTORY "/" DEFAULT_MODEL_NAME ".bin";
+static char dataset_path[] = "data/becquer.txt";
 static const float default_learning_rate = 0.001f;
+static const char default_model_path[] = MODEL_DIRECTORY "/" DEFAULT_MODEL_NAME ".bin";
 
 typedef struct {
     const char *model_name;
-    model_architecture architecture;
-    int legacy_hidden;
+    const char *data_path;
+    const char *train_path;
+    const char *validation_path;
+    const char *bpe_checkpoint;
+    const char *resume_checkpoint;
     int context;
+    int context_set;
     int batch_size;
     int workers;
     int use_cuda;
@@ -45,9 +49,12 @@ typedef struct {
     int checkpoint_interval;
     int save_best;
     int patience;
+    int lr_patience;
     float min_delta;
     float dropout;
     float learning_rate;
+    float lr_factor;
+    float min_learning_rate;
 } train_options;
 
 static int parse_int_at_least(const char *text, int minimum, int *result)
@@ -82,16 +89,32 @@ static int parse_train_options(int argc, char **argv, train_options *options)
     for (int i = 0; i < argc; i += 2)
     {
         const char *flag = argv[i];
+        const char **path = NULL;
+        if (strcmp(flag, "--data") == 0)
+            path = &options->data_path;
+        else if (strcmp(flag, "--train-data") == 0)
+            path = &options->train_path;
+        else if (strcmp(flag, "--validation-data") == 0)
+            path = &options->validation_path;
+        else if (strcmp(flag, "--bpe-from") == 0)
+            path = &options->bpe_checkpoint;
+        else if (strcmp(flag, "--resume") == 0)
+            path = &options->resume_checkpoint;
         int is_name = strcmp(flag, "-n") == 0;
-        int is_architecture = strcmp(flag, "-a") == 0;
         int is_device = strcmp(flag, "--device") == 0;
         int is_save_best = strcmp(flag, "--save-best") == 0;
         int is_patience = strcmp(flag, "--patience") == 0;
         int is_min_delta = strcmp(flag, "--min-delta") == 0;
         int is_dropout = strcmp(flag, "--dropout") == 0;
+        int is_lr_patience = strcmp(flag, "--lr-patience") == 0;
+        int is_lr_factor = strcmp(flag, "--lr-factor") == 0;
+        int is_min_lr = strcmp(flag, "--min-lr") == 0;
         int *field = NULL;
         if (strcmp(flag, "-c") == 0)
+        {
             field = &options->context;
+            options->context_set = 1;
+        }
         else if (strcmp(flag, "-b") == 0)
             field = &options->batch_size;
         else if (strcmp(flag, "-j") == 0)
@@ -100,10 +123,9 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             field = &options->steps;
         else if (strcmp(flag, "-i") == 0)
             field = &options->checkpoint_interval;
-        else if (strcmp(flag, "-H") == 0)
-            field = &options->legacy_hidden;
-        else if (!is_name && !is_architecture && !is_device && !is_save_best &&
-                 !is_patience && !is_min_delta && !is_dropout && strcmp(flag, "-l") != 0)
+        else if (path == NULL && !is_name && !is_device && !is_save_best &&
+                 !is_patience && !is_min_delta && !is_dropout && !is_lr_patience &&
+                 !is_lr_factor && !is_min_lr && strcmp(flag, "-l") != 0)
         {
             fprintf(stderr, "Unknown option: %s\n", flag);
             return 0;
@@ -116,7 +138,12 @@ static int parse_train_options(int argc, char **argv, train_options *options)
         }
         const char *value = argv[i + 1];
         int valid;
-        if (is_name)
+        if (path != NULL)
+        {
+            valid = value[0] != '\0';
+            *path = value;
+        }
+        else if (is_name)
         {
             const char name_chars[] =
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
@@ -124,24 +151,6 @@ static int parse_train_options(int argc, char **argv, train_options *options)
                     value[strspn(value, name_chars)] == '\0';
             if (valid)
                 options->model_name = value;
-        }
-        else if (is_architecture)
-        {
-            valid = 1;
-            if (strcmp(value, "slm5") == 0)
-                options->architecture = MODEL_ARCH_LEGACY_FLAT;
-            else if (strcmp(value, "slm6") == 0)
-                options->architecture = MODEL_ARCH_POSITIONAL;
-            else if (strcmp(value, "slm7") == 0)
-                options->architecture = MODEL_ARCH_POSITIONAL_EMBEDDINGS;
-            else if (strcmp(value, "slm8") == 0)
-                options->architecture = MODEL_ARCH_FEED_FORWARD;
-            else if (strcmp(value, "slm9") == 0)
-                options->architecture = MODEL_ARCH_MULTI_HEAD;
-            else if (strcmp(value, "slmx") == 0)
-                options->architecture = MODEL_ARCH_SLMX;
-            else
-                valid = 0;
         }
         else if (is_device)
         {
@@ -156,6 +165,12 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             valid = parse_nonnegative_float(value, &options->min_delta);
         else if (is_dropout)
             valid = parse_nonnegative_float(value, &options->dropout) && options->dropout < 1.0f;
+        else if (is_lr_patience)
+            valid = parse_int_at_least(value, 1, &options->lr_patience);
+        else if (is_lr_factor)
+            valid = parse_positive_float(value, &options->lr_factor) && options->lr_factor < 1.0f;
+        else if (is_min_lr)
+            valid = parse_positive_float(value, &options->min_learning_rate);
         else if (field != NULL)
             valid = parse_int_at_least(value, 1, field);
         else
@@ -166,26 +181,31 @@ static int parse_train_options(int argc, char **argv, train_options *options)
             return 0;
         }
     }
-    if (options->legacy_hidden != 0 && options->architecture != MODEL_ARCH_LEGACY_FLAT)
+    if ((options->train_path == NULL) != (options->validation_path == NULL))
     {
-        fprintf(stderr, "-H requires -a slm5.\n");
+        fprintf(stderr, "--train-data and --validation-data must be used together.\n");
         return 0;
     }
-    if (options->use_cuda && (options->architecture != MODEL_ARCH_SLMX || options->workers != 1))
+    if (options->data_path != NULL &&
+        (options->train_path != NULL || options->validation_path != NULL))
     {
-        fprintf(stderr, "--device cuda requires -a slmx; -j controls CPU workers.\n");
+        fprintf(stderr, "--data cannot be combined with --train-data or --validation-data.\n");
         return 0;
     }
-    if (options->dropout > 0.0f && options->architecture != MODEL_ARCH_FEED_FORWARD &&
-        options->architecture != MODEL_ARCH_MULTI_HEAD && options->architecture != MODEL_ARCH_SLMX)
+    if (options->resume_checkpoint != NULL && options->bpe_checkpoint != NULL)
     {
-        fprintf(stderr, "--dropout above 0 requires -a slm8, -a slm9 or -a slmx.\n");
+        fprintf(stderr, "--resume already loads BPE and cannot be combined with --bpe-from.\n");
         return 0;
     }
-    if (options->workers > 1 && options->architecture != MODEL_ARCH_FEED_FORWARD &&
-        options->architecture != MODEL_ARCH_MULTI_HEAD && options->architecture != MODEL_ARCH_SLMX)
+    if (options->use_cuda && options->workers != 1)
     {
-        fprintf(stderr, "-j above 1 requires -a slm8, -a slm9 or -a slmx.\n");
+        fprintf(stderr, "-j controls CPU workers and must be 1 with --device cuda.\n");
+        return 0;
+    }
+    if (options->min_learning_rate > 0.0f &&
+        options->min_learning_rate > options->learning_rate)
+    {
+        fprintf(stderr, "--min-lr cannot exceed the initial -l learning rate.\n");
         return 0;
     }
 #ifndef _OPENMP
@@ -213,112 +233,161 @@ static double monotonic_seconds(void)
 #endif
 }
 
+static int encode_corpus(corpus *data)
+{
+    return bpe_encode(&data->bpe, (const unsigned char *)data->text, data->length,
+                      &data->token_ids, &data->token_count);
+}
+
+static int init_training_bpe(corpus *data, const char *checkpoint_path)
+{
+    if (checkpoint_path == NULL)
+        return bpe_train(data);
+
+    Model *source = NULL;
+    corpus checkpoint = {0};
+    model_load(checkpoint_path, &source, &checkpoint);
+    if (source == NULL)
+        return 0;
+    model_free(source);
+    /* Loading constructs a model. Restore the seed before initializing new weights. */
+    srand(1);
+    data->bpe = checkpoint.bpe;
+    return encode_corpus(data);
+}
+
 static int train(const train_options *options)
 {
     size_t path_capacity = sizeof(MODEL_DIRECTORY "/.best.bin") + strlen(options->model_name);
+    size_t metrics_capacity = sizeof(HISTORY_DIRECTORY "/.csv") + strlen(options->model_name);
     char checkpoint_path[path_capacity];
-    char metrics_path[path_capacity];
+    char metrics_path[metrics_capacity];
     char best_path[path_capacity];
     snprintf(checkpoint_path, sizeof checkpoint_path, MODEL_DIRECTORY "/%s.bin",
              options->model_name);
-    snprintf(metrics_path, sizeof metrics_path, MODEL_DIRECTORY "/%s.csv",
+    snprintf(metrics_path, sizeof metrics_path, HISTORY_DIRECTORY "/%s.csv",
              options->model_name);
     snprintf(best_path, sizeof best_path, MODEL_DIRECTORY "/%s.best.bin", options->model_name);
 
     corpus data = {0};
-    corpus_load(dataset_path, &data);
-    CorpusSplit split;
-    if (!corpus_split_paragraphs(data.text, data.length, &split))
+    corpus fixed_validation = {0};
+    corpus train_data = {0};
+    corpus validation_data = {0};
+    Model *model = NULL;
+    int context = options->context;
+    const char *corpus_source = options->train_path != NULL
+        ? options->train_path
+        : (options->data_path != NULL ? options->data_path : dataset_path);
+    corpus_load(corpus_source, &data);
+    if (options->validation_path != NULL)
     {
-        fprintf(stderr, "Could not split the corpus into paragraph blocks.\n");
-        free(data.text);
-        return EXIT_FAILURE;
+        corpus_load(options->validation_path, &fixed_validation);
+        if (fixed_validation.length > 0 &&
+            strlen(fixed_validation.text) == fixed_validation.length &&
+            strstr(data.text, fixed_validation.text) != NULL)
+        {
+            fprintf(stderr, "Training data contains the full validation file.\n");
+            goto corpus_error;
+        }
+        train_data.text = data.text;
+        train_data.length = data.length;
+        validation_data.text = fixed_validation.text;
+        validation_data.length = fixed_validation.length;
     }
-
-    corpus train_data = {
-        .text = data.text + split.train.start,
-        .length = split.train.length
-    };
-    if (!bpe_train(&train_data))
+    else
     {
-        fprintf(stderr, "Could not train BPE on the training block.\n");
-        free(data.text);
-        return EXIT_FAILURE;
+        CorpusSplit split;
+        if (!corpus_split_paragraphs(data.text, data.length, &split))
+        {
+            fprintf(stderr, "Could not split the corpus into paragraph blocks.\n");
+            goto corpus_error;
+        }
+        train_data.text = data.text + split.train.start;
+        train_data.length = split.train.length;
+        validation_data.text = data.text + split.validation.start;
+        validation_data.length = split.validation.length;
     }
-
-    corpus validation_data = {
-        .text = data.text + split.validation.start,
-        .length = split.validation.length,
-        .bpe = train_data.bpe
-    };
-    if (!bpe_encode(&validation_data.bpe,
-                    (const unsigned char *)validation_data.text,
-                    validation_data.length,
-                    &validation_data.token_ids, &validation_data.token_count))
+    if (options->resume_checkpoint != NULL)
+    {
+        corpus resumed = {0};
+        model_load(options->resume_checkpoint, &model, &resumed);
+        if (model == NULL)
+        {
+            fprintf(stderr, "Could not load checkpoint to resume from: %s\n",
+                    options->resume_checkpoint);
+            goto corpus_error;
+        }
+        if (options->context_set && options->context != model->context)
+        {
+            fprintf(stderr, "Checkpoint %s has context %d, which does not match -c %d.\n",
+                    options->resume_checkpoint, model->context, options->context);
+            goto corpus_error;
+        }
+        context = model->context;
+        train_data.bpe = resumed.bpe;
+        if (!encode_corpus(&train_data))
+        {
+            fprintf(stderr, "Could not encode the training block with resumed BPE.\n");
+            goto corpus_error;
+        }
+        printf("Resumed weights and BPE from: %s (context %d, vocab %d)\n",
+               options->resume_checkpoint, model->context, model->vocab_size);
+    }
+    else if (!init_training_bpe(&train_data, options->bpe_checkpoint))
+    {
+        fprintf(stderr, "Could not initialize BPE for the training block.\n");
+        goto corpus_error;
+    }
+    validation_data.bpe = train_data.bpe;
+    if (!encode_corpus(&validation_data))
     {
         fprintf(stderr, "Could not encode the validation block with BPE.\n");
-        free(train_data.token_ids);
-        free(data.text);
-        return EXIT_FAILURE;
+        goto corpus_error;
     }
-
-    size_t train_windows = corpus_token_window_count(&train_data, options->context);
+    if (options->validation_path != NULL)
+        printf("Training data: %s | validation data: %s\n",
+               options->train_path, options->validation_path);
+    else if (options->data_path != NULL)
+        printf("Corpus file: %s\n", options->data_path);
+    if (options->bpe_checkpoint != NULL)
+        printf("BPE source: %s\n", options->bpe_checkpoint);
+    size_t train_windows = corpus_token_window_count(&train_data, context);
     if (train_windows == 0)
     {
         fprintf(stderr, "The training block is too short: it needs more than %d tokens.\n",
-                options->context);
-        free(validation_data.token_ids);
-        free(train_data.token_ids);
-        free(data.text);
-        return EXIT_FAILURE;
+                context);
+        goto corpus_error;
     }
-    size_t validation_windows = corpus_token_window_count(&validation_data, options->context);
+    size_t validation_windows = corpus_token_window_count(&validation_data, context);
     if (validation_windows == 0)
     {
         fprintf(stderr, "The validation block is too short: it needs more than %d tokens.\n",
-                options->context);
-        free(validation_data.token_ids);
-        free(train_data.token_ids);
-        free(data.text);
-        return EXIT_FAILURE;
+                context);
+        goto corpus_error;
     }
     printf("Corpus: %zu training bytes, %zu validation bytes; %zu training windows, "
            "%zu validation windows.\n",
            train_data.length, validation_data.length, train_windows, validation_windows);
 #ifdef _WIN32
     int directory_status = _mkdir(MODEL_DIRECTORY);
+    int history_status = _mkdir(HISTORY_DIRECTORY);
 #else
     int directory_status = mkdir(MODEL_DIRECTORY, 0777);
+    int history_status = mkdir(HISTORY_DIRECTORY, 0777);
 #endif
     if (directory_status != 0 && errno != EEXIST)
     {
         perror(MODEL_DIRECTORY);
-        free(validation_data.token_ids);
-        free(train_data.token_ids);
-        free(data.text);
-        return EXIT_FAILURE;
+        goto corpus_error;
+    }
+    if (history_status != 0 && errno != EEXIST)
+    {
+        perror(HISTORY_DIRECTORY);
+        goto corpus_error;
     }
 
-    int positional = options->architecture != MODEL_ARCH_LEGACY_FLAT;
-    int hidden = positional ? 1 : options->legacy_hidden;
-    if (hidden == 0)
-        hidden = DEFAULT_LEGACY_HIDDEN;
-    int multi_head = options->architecture == MODEL_ARCH_MULTI_HEAD ||
-                     options->architecture == MODEL_ARCH_SLMX;
-    int with_feed_forward = options->architecture == MODEL_ARCH_FEED_FORWARD || multi_head;
-    int width = options->architecture == MODEL_ARCH_SLMX ? MODEL_SLMX_WIDTH
-        : with_feed_forward ? MODEL_SLM8_WIDTH : MODEL_LEGACY_WIDTH;
-    Model *model = model_create_with_width(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count,
-                                           options->context, hidden, width);
-    if (options->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ||
-        with_feed_forward)
-        model_enable_position_embeddings(model);
-    else
-        model->architecture = options->architecture;
-    if (with_feed_forward)
-        model_enable_feed_forward(model);
-    if (multi_head)
-        model_enable_multi_head(model, MODEL_SLM9_BLOCKS);
+    if (model == NULL)
+        model = model_create(BPE_BASE_VOCAB_SIZE + train_data.bpe.merge_count, context);
     model->optimizer = OPTIMIZER_ADAM;
     model->dropout = options->dropout;
     int workers = options->workers < options->batch_size ? options->workers : options->batch_size;
@@ -329,21 +398,13 @@ static int train(const train_options *options)
     else if (workers > 1)
         pool = model_train_pool_create(model, options->batch_size, workers);
     if ((options->use_cuda && gpu == NULL) || (workers > 1 && pool == NULL))
-    {
-        model_free(model);
-        free(validation_data.token_ids);
-        free(train_data.token_ids);
-        free(data.text);
-        return EXIT_FAILURE;
-    }
+        goto corpus_error;
     if (gpu != NULL)
         printf("Training device: CUDA\n");
     else
         printf("Training worker slots: %d\n", workers);
-    if (multi_head)
-        printf("%s: width %d, %d blocks, %d heads per block\n",
-               model->architecture == MODEL_ARCH_SLMX ? "SLMX" : "SLM9",
-               model->E.cols, model_block_count(model), model->attention1.num_heads);
+    printf("Architecture: width %d, %d blocks, %d heads per block\n",
+           model->E.cols, model_block_count(model), model->attention1.num_heads);
     /* Sample the same training windows even if initialization consumes a different RNG sequence. */
     srand(2);
     FILE *metrics = NULL;
@@ -353,6 +414,9 @@ static int train(const train_options *options)
     int stale_validations = 0;
     double best_loss = INFINITY;
     double patience_reference = INFINITY;
+    double lr_reference = INFINITY;
+    float current_learning_rate = options->learning_rate;
+    int stale_lr_validations = 0;
     double training_seconds = 0.0;
     while (completed < options->steps)
     {
@@ -363,8 +427,8 @@ static int train(const train_options *options)
         ModelEvalLoss validation;
         double start = monotonic_seconds();
         int trained = gpu != NULL
-            ? gpu_train_steps(gpu, &train_data, batches, options->learning_rate, &training_loss)
-            : model_train_steps_with_pool(model, &train_data, batches, options->learning_rate,
+            ? gpu_train_steps(gpu, &train_data, batches, current_learning_rate, &training_loss)
+            : model_train_steps_with_pool(model, &train_data, batches, current_learning_rate,
                                            batches, options->batch_size, &training_loss, pool);
         if (!trained)
         {
@@ -407,11 +471,19 @@ static int train(const train_options *options)
         }
         else
             stale_validations++;
+        if (validation.last_position_loss < lr_reference &&
+            lr_reference - validation.last_position_loss >= (double)options->min_delta)
+        {
+            lr_reference = validation.last_position_loss;
+            stale_lr_validations = 0;
+        }
+        else
+            stale_lr_validations++;
         if (metrics == NULL)
         {
             metrics = fopen(metrics_path, "w");
             if (metrics == NULL ||
-                fputs("step,train_loss,val_loss,val_windows,val_loss_all_positions,train_seconds\n",
+                fputs("step,train_loss,val_loss,val_windows,val_loss_all_positions,train_seconds,learning_rate\n",
                       metrics) == EOF)
             {
                 fprintf(stderr, "Could not initialize training metrics in %s.\n", metrics_path);
@@ -422,8 +494,8 @@ static int train(const train_options *options)
         if (fprintf(metrics, "%d,%.17g,%.17g,%zu,",
                     completed, training_loss, validation.last_position_loss,
                     validation.windows) < 0 ||
-            (positional && fprintf(metrics, "%.17g", validation.all_positions_loss) < 0) ||
-            fprintf(metrics, ",%.6f\n", training_seconds) < 0 ||
+            fprintf(metrics, "%.17g", validation.all_positions_loss) < 0 ||
+            fprintf(metrics, ",%.6f,%.9g\n", training_seconds, current_learning_rate) < 0 ||
             fflush(metrics) == EOF)
         {
             fprintf(stderr, "Could not write training metrics to %s.\n", metrics_path);
@@ -433,10 +505,21 @@ static int train(const train_options *options)
         printf("Batches: %d | training loss: %.6f | validation loss (last position): %.6f "
                "(%zu windows)", completed, training_loss, validation.last_position_loss,
                validation.windows);
-        if (positional)
-            printf(" | validation loss (all positions): %.6f", validation.all_positions_loss);
+        printf(" | validation loss (all positions): %.6f", validation.all_positions_loss);
         printf(" | training time: %.2f s | checkpoint: %s\n", training_seconds, checkpoint_path);
         fflush(stdout);
+        if (options->lr_patience > 0 && stale_lr_validations >= options->lr_patience &&
+            current_learning_rate > options->min_learning_rate)
+        {
+            float reduced = current_learning_rate * options->lr_factor;
+            if (reduced < options->min_learning_rate)
+                reduced = options->min_learning_rate;
+            printf("Reducing learning rate at step %d from %.9g to %.9g after %d validations without sufficient improvement.\n",
+                   completed, current_learning_rate, reduced, stale_lr_validations);
+            current_learning_rate = reduced;
+            stale_lr_validations = 0;
+            stale_validations = 0;
+        }
         if (options->patience > 0 && stale_validations >= options->patience)
         {
             printf("Early stopping at step %d after %d validations without sufficient improvement.\n",
@@ -462,8 +545,18 @@ static int train(const train_options *options)
     model_free(model);
     free(validation_data.token_ids);
     free(train_data.token_ids);
+    free(fixed_validation.text);
     free(data.text);
     return status;
+
+corpus_error:
+    if (model != NULL)
+        model_free(model);
+    free(validation_data.token_ids);
+    free(train_data.token_ids);
+    free(fixed_validation.text);
+    free(data.text);
+    return EXIT_FAILURE;
 }
 
 /* Returns 1 for a line, 0 at EOF and -1 for a line that exceeds the buffer. */
@@ -579,7 +672,8 @@ static int same_tokenizer(const BpeTokenizer *a, const BpeTokenizer *b)
     return 1;
 }
 
-static int evaluate_checkpoints(const char *first, const char *second, int validation)
+static int evaluate_checkpoints(const char *first, const char *second, int validation,
+                                const char *data_path)
 {
     const char *paths[] = {first, second};
     Model *models[2] = {NULL, NULL};
@@ -602,55 +696,38 @@ static int evaluate_checkpoints(const char *first, const char *second, int valid
         goto cleanup;
     }
 
-    corpus_load(dataset_path, &raw);
-
-    CorpusSplit split;
-    if (!corpus_split_paragraphs(raw.text, raw.length, &split))
+    corpus_load(data_path != NULL ? data_path : dataset_path, &raw);
+    block.text = raw.text;
+    block.length = raw.length;
+    if (data_path == NULL)
     {
-        fprintf(stderr, "Could not split the corpus into paragraph blocks.\n");
-        goto cleanup;
+        CorpusSplit split;
+        if (!corpus_split_paragraphs(raw.text, raw.length, &split))
+        {
+            fprintf(stderr, "Could not split the corpus into paragraph blocks.\n");
+            goto cleanup;
+        }
+        CorpusRange range = validation ? split.validation : split.test;
+        block.text += range.start;
+        block.length = range.length;
     }
-
-    CorpusRange range = validation ? split.validation : split.test;
-    block = (corpus) {
-        .text = raw.text + range.start,
-        .length = range.length,
-        .bpe = checkpoints[0].bpe
-    };
-    if (!bpe_encode(&block.bpe, (const unsigned char *)block.text,
-                    block.length, &block.token_ids, &block.token_count))
+    block.bpe = checkpoints[0].bpe;
+    if (!encode_corpus(&block))
     {
         fprintf(stderr, "Could not encode the evaluation block with the checkpoint BPE tokenizer.\n");
         goto cleanup;
     }
-
     for (size_t i = 0; i < model_count; i++)
     {
         ModelEvalLoss result;
         if (!model_eval_losses(models[i], &block, validation ? VALIDATION_WINDOWS : 0, &result))
             goto cleanup;
-        int positional = models[i]->architecture != MODEL_ARCH_LEGACY_FLAT;
-        const char *architecture = models[i]->architecture == MODEL_ARCH_SLMX ? "SLMX"
-            : models[i]->architecture == MODEL_ARCH_MULTI_HEAD ? "SLM9"
-            : models[i]->architecture == MODEL_ARCH_FEED_FORWARD ? "SLM8"
-            : models[i]->architecture == MODEL_ARCH_POSITIONAL_EMBEDDINGS ? "SLM7"
-            : positional ? "SLM6" : "SLM5";
         if (validation)
-        {
-            printf("%s (%s", paths[i], architecture);
-            if (models[i]->architecture == MODEL_ARCH_MULTI_HEAD || models[i]->architecture == MODEL_ARCH_SLMX)
-                printf(", width %d, %d blocks, %d heads", models[i]->E.cols,
-                       model_block_count(models[i]), models[i]->attention1.num_heads);
-            printf(") | val_loss: %.6f | val_windows: %zu", result.last_position_loss,
-                   result.windows);
-            if (positional)
-                printf(" | val_loss_all_positions: %.6f", result.all_positions_loss);
-            putchar('\n');
-        }
+            printf("%s | val_loss: %.6f | val_windows: %zu | val_loss_all_positions: %.6f\n",
+                   paths[i], result.last_position_loss, result.windows, result.all_positions_loss);
         else
             printf("Test loss: %.6f | windows evaluated: %zu\n",
-                   positional ? result.all_positions_loss : result.last_position_loss,
-                   result.windows);
+                   result.all_positions_loss, result.windows);
     }
 
     if (second != NULL)
@@ -681,8 +758,8 @@ static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream,
             "Usage: %s [generate [checkpoint] [--device cpu|cuda] [-t X] [-k N] | train [options]\n"
-            "           | evaluate test <checkpoint>\n"
-            "           | evaluate validation <checkpoint> [other_checkpoint]]\n"
+            "           | evaluate test <checkpoint> [--data FILE]\n"
+            "           | evaluate validation <checkpoint> [other_checkpoint] [--data FILE]]\n"
             "  generate defaults to %s.\n"
             "  -t X   Generation temperature, greater than zero (default: 1.0)\n"
             "  -k N   Generation top-k (default: 0 = full vocabulary, 1 = greedy)\n"
@@ -690,27 +767,34 @@ static void print_usage(FILE *stream, const char *program)
             "           Use ASCII letters, digits, underscores or hyphens (no leading hyphen).\n"
             "  -c N   Context length in tokens (default: %d)\n"
             "  -b N   Windows per batch (default: %d)\n"
-            "  -j N   Training workers for slm8/slm9/slmx, up to the batch size (default: 1)\n"
-            "  --device cpu|cuda  Training or generation device (default: cpu; CUDA supports slmx)\n"
+            "  -j N   Training workers for CPU, up to the batch size (default: 1)\n"
+            "  --device cpu|cuda  Training or generation device (default: cpu)\n"
+            "  --data FILE  Single corpus file split 90/5/5 (default: data/becquer.txt)\n"
+            "  --train-data FILE --validation-data FILE  Use separate files for training and validation\n"
+            "  --bpe-from CHECKPOINT  Reuse BPE merge rules from a checkpoint with newly initialized weights\n"
+            "  --resume CHECKPOINT    Load both BPE and weights from a checkpoint (for fine-tuning or resuming)\n"
             "  -s N   Training steps (default: %d)\n"
-            "  -a A   Architecture: slm5, slm6, slm7, slm8, slm9 or slmx (default: slm6)\n"
-            "         New slm8 models use 64-dimensional embeddings.\n"
-            "         slm9 uses 64 dimensions and slmx uses 384 dimensions.\n"
-            "         Both train with six blocks and six heads per block.\n"
-            "  -H N   Hidden layer size for slm5 (default: %d)\n"
+            "  Architecture: %d dimensions, %d Pre-LayerNorm blocks, %d heads per block.\n"
             "  -i N   Checkpoint interval in steps (default: %d)\n"
             "  --save-best 0|1  Save <name>.best.bin on lower val_loss (default: 0)\n"
             "  --patience N     Stop after N validations without improvement (default: 0 = off)\n"
             "  --min-delta X    Minimum loss decrease to reset patience (default: 0)\n"
-            "  --dropout P      Feed-forward dropout for slm8/slm9/slmx, 0 <= P < 1 (default: 0)\n"
+            "  --lr-patience N  Reduce LR after N stale validations (default: 0 = off)\n"
+            "  --lr-factor X    LR reduction factor, 0 < X < 1 (default: 0.5)\n"
+            "  --min-lr X       Minimum learning rate (default: 0.00005)\n"
+            "  --dropout P      Feed-forward dropout, 0 <= P < 1 (default: 0)\n"
             "  -l X   Adam learning rate (default: %g)\n"
             "  -h     Show this help\n",
             program, default_model_path, DEFAULT_MODEL_NAME, DEFAULT_CONTEXT, BATCH_SIZE, DEFAULT_STEPS,
-            DEFAULT_LEGACY_HIDDEN, CHECKPOINT_INTERVAL, default_learning_rate);
+            SLMX_WIDTH, SLMX_BLOCKS, SLMX_HEADS, CHECKPOINT_INTERVAL, default_learning_rate);
 }
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
     srand(1);
     if (argc == 1)
         return generate_from_prompt(default_model_path, 1.0f, 0, 0);
@@ -730,23 +814,33 @@ int main(int argc, char **argv)
     {
         train_options options = {
             .model_name = DEFAULT_MODEL_NAME,
-            .architecture = MODEL_ARCH_POSITIONAL,
             .context = DEFAULT_CONTEXT,
             .batch_size = BATCH_SIZE,
             .workers = 1,
             .steps = DEFAULT_STEPS,
             .checkpoint_interval = CHECKPOINT_INTERVAL,
-            .learning_rate = default_learning_rate
+            .learning_rate = default_learning_rate,
+            .lr_factor = 0.5f,
+            .min_learning_rate = 0.00005f
         };
         if (parse_train_options(argc - 2, argv + 2, &options))
             return train(&options);
     }
 
-    if (argc == 4 && strcmp(argv[1], "evaluate") == 0 && strcmp(argv[2], "test") == 0)
-        return evaluate_checkpoints(argv[3], NULL, 0);
-    if ((argc == 4 || argc == 5) && strcmp(argv[1], "evaluate") == 0 &&
-        strcmp(argv[2], "validation") == 0)
-        return evaluate_checkpoints(argv[3], argc == 5 ? argv[4] : NULL, 1);
+    if (argc >= 4 && strcmp(argv[1], "evaluate") == 0)
+    {
+        const char *data_path = NULL;
+        if (argc >= 6 && strcmp(argv[argc - 2], "--data") == 0)
+        {
+            data_path = argv[argc - 1];
+            argc -= 2;
+        }
+        if (argc == 4 && strcmp(argv[2], "test") == 0)
+            return evaluate_checkpoints(argv[3], NULL, 0, data_path);
+        if ((argc == 4 || argc == 5) && strcmp(argv[2], "validation") == 0 &&
+            (argc == 4 || argv[4][0] != '-'))
+            return evaluate_checkpoints(argv[3], argc == 5 ? argv[4] : NULL, 1, data_path);
+    }
 
     print_usage(stderr, argv[0]);
     return EXIT_FAILURE;

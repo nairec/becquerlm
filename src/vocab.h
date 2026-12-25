@@ -6,7 +6,7 @@
 
 enum {
     BPE_BASE_VOCAB_SIZE = 256,
-    BPE_MAX_VOCAB_SIZE = 512,
+    BPE_MAX_VOCAB_SIZE = 2048,
     BPE_MAX_MERGES = BPE_MAX_VOCAB_SIZE - BPE_BASE_VOCAB_SIZE,
     BPE_MAX_TOKEN_BYTES = 256
 };
@@ -48,7 +48,7 @@ typedef struct {
 /* Divide byte ranges at paragraph boundaries into deterministic 90/5/5 sets. */
 int corpus_split_paragraphs(const char *text, size_t length, CorpusSplit *split);
 
-void corpus_load(char* path, corpus* corpus);
+void corpus_load(const char *path, corpus *corpus);
 /* Train BPE and store the final token sequence. Zero-initialize the corpus
  * before first use and free token_ids when done. Returns 0 on allocation failure. */
 int bpe_train(corpus *data);
